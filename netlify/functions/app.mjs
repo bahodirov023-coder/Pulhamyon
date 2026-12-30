@@ -38,17 +38,18 @@ function parse(text) {
   text = text.replace(/(\d+(?:[.,]\d+)?)\s*(ming|million|mln)(?![a-z])/gi,
     (_, n, u) => Math.round(Number(n.replace(",", ".")) * (u.toLowerCase() === "ming" ? 1e3 : 1e6)));
   const NUM = "(\\d{1,3}(?:[ .,]\\d{3})+|\\d+)";
-  let sign, digits, note, m = text.match(new RegExp(`^([+-]?)\\s*${NUM}(?:\\s+([\\s\\S]*))?$`));
-  if (m) [, sign, digits, note] = m;
+  let sign, digits, note, label, m = text.match(new RegExp(`^([+-]?)\\s*${NUM}(?:\\s+([\\s\\S]*))?$`));
+  if (m) { [, sign, digits, note] = m; label = note; }
   else {
     m = text.match(new RegExp(`^([\\s\\S]*?\\D)\\s+([+-]?)\\s*${NUM}(?:\\s*so['‘’]?m)?$`, "i"));
     if (!m) return null;
     [, note, sign, digits] = m;
-    note = note.trim().replace(/(?<=[\p{L}‘’']{3})ga$|(?<=k)ka$|(?<=q)qa$/u, "");
+    label = note.trim();
+    note = label.replace(/(?<=[\p{L}‘’']{3})ga$|(?<=k)ka$|(?<=q)qa$/u, "");
   }
   const amount = Number(digits.replace(/\D/g, ""));
   if (!(amount > 0 && amount <= 1e13)) return null;
-  return { type: sign === "+" ? "income" : "expense", amount, note: (note || "").trim().slice(0, 100) };
+  return { type: sign === "+" ? "income" : "expense", amount, note: (note || "").trim().slice(0, 100), label: (label || "").trim().slice(0, 100) };
 }
 
 async function answer(chat, text) {
@@ -71,8 +72,41 @@ async function answer(chat, text) {
   }
   const p = parse(text);
   if (!p) return "Tushunmadim 🙂 Masalan:\ntaksiga 20000\n+500000 maosh";
-  await add(chat, { ...p, category: "Boshqa", isoDate: today() });
-  return `✅ ${p.type === "income" ? "Kirim" : "Chiqim"}\nSumma: ${fmt(p.amount)} so‘m\nIzoh: ${p.note || "—"}`;
+  return p; // hali saqlanmaydi, avval tasdiqlanadi
+}
+
+const line = (p) => {
+  const l = p.label || (p.type === "income" ? "Kirim" : "Xarajat");
+  return `• ${l[0].toUpperCase()}${l.slice(1)} ${p.amount.toLocaleString("en-US")} UZS`;
+};
+
+async function ask(chat, p) {
+  const id = Date.now() * 1000 + Math.floor(Math.random() * 1000);
+  await db().setJSON(`wait/${chat}/${id}`, { ...p, isoDate: today() });
+  await tg("sendMessage", {
+    chat_id: chat,
+    text: `❓ ${p.type === "income" ? "Kirimni" : "Xarajatni"} tasdiqlaysizmi?\n${line(p)}`,
+    reply_markup: { inline_keyboard: [[
+      { text: "✅ Tasdiqlash", callback_data: `ok:${id}` },
+      { text: "❌ Bekor qilish", callback_data: `no:${id}` },
+    ]] },
+  });
+}
+
+async function pressed(q) {
+  const chat = q.message?.chat.id;
+  const [act, id] = String(q.data).split(":");
+  const key = `wait/${chat}/${id}`;
+  const p = await db().get(key, { type: "json" });
+  let text = "⌛ Bu so‘rov eskirgan.";
+  if (p && act === "ok") {
+    // bir xil id: ikki marta bosilsa ham bitta yozuv bo'ladi
+    await db().setJSON(`tx/${chat}/${id}`, { id: Number(id), type: p.type, amount: p.amount, note: p.note, category: "Boshqa", isoDate: p.isoDate });
+    text = `✅ Muvaffaqiyatli bajarildi:\n${line(p)}`;
+  } else if (p) text = `❌ Bekor qilindi:\n${line(p)}`;
+  if (p) await db().delete(key);
+  await tg("answerCallbackQuery", { callback_query_id: q.id });
+  if (p) await tg("editMessageText", { chat_id: chat, message_id: q.message.message_id, text });
 }
 
 export default async (req) => {
@@ -83,7 +117,12 @@ export default async (req) => {
   }
   if (pathname === "/bot") {
     if (req.headers.get("x-telegram-bot-api-secret-token") !== secret()) return new Response("", { status: 403 });
-    const msg = (await req.json()).message;
+    const update = await req.json();
+    if (update.callback_query) {
+      await pressed(update.callback_query);
+      return new Response("ok");
+    }
+    const msg = update.message;
     if (msg?.chat?.type !== "private") return new Response("ok");
     const chat = msg.chat.id, text = (msg.text || "").trim();
     let reply_markup = KEYS, out;
@@ -91,7 +130,8 @@ export default async (req) => {
       out = `Assalomu alaykum, ${msg.from.first_name}!\nPulHamyon — xarajatlaringizni 5 soniyada yozib boradigan hamyon.\n\n✍️ Shu chatga yozing: ovqatga 20000\n\nYoki pastdagi tugma bilan ilovani oching 👇`;
       reply_markup = { inline_keyboard: [[{ text: "📱 Ilovani ochish", web_app: { url: await link(chat, origin) } }]] };
     } else out = await answer(chat, text);
-    await tg("sendMessage", { chat_id: chat, text: out, reply_markup });
+    if (typeof out === "object") await ask(chat, out);
+    else await tg("sendMessage", { chat_id: chat, text: out, reply_markup });
     return new Response("ok");
   }
   // Sayt uchun API
