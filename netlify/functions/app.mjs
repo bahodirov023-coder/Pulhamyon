@@ -1,7 +1,7 @@
 import { getStore } from "@netlify/blobs";
 import { createHash, randomBytes } from "node:crypto";
 
-export const config = { path: ["/api/tx", "/api/tx/*", "/bot", "/setup"] };
+export const config = { path: ["/api/tx", "/api/tx/*", "/bot", "/setup", "/api/visit"] };
 
 const env = (k) => process.env[k];
 const db = () => getStore({ name: "hamyon", consistency: "strong" });
@@ -109,11 +109,30 @@ async function pressed(q) {
   if (p) await tg("editMessageText", { chat_id: chat, message_id: q.message.message_id, text });
 }
 
+async function people(prefix) {
+  const { blobs } = await db().list({ prefix });
+  const all = (await Promise.all(blobs.map((b) => db().get(b.key, { type: "json" })))).filter(Boolean);
+  return all.sort((a, b) => b.date.localeCompare(a.date));
+}
+async function users() {
+  const bot = await people("user/"), web = await people("web/");
+  const row = (u) => `• ${u.name} ${u.email || (u.username ? "@" + u.username : "")} (${u.date})`;
+  return `🤖 Bot: ${bot.length} kishi\n${bot.slice(0, 25).map(row).join("\n")}\n\n🌐 Sayt: ${web.length} kishi\n${web.slice(0, 25).map(row).join("\n")}`.slice(0, 4000);
+}
+
 export default async (req) => {
   const { pathname, origin } = new URL(req.url);
   if (pathname === "/setup") {
     const r = await tg("setWebhook", { url: `${origin}/bot`, secret_token: secret() });
     return new Response(r.ok ? "Bot ulandi ✅" : "Xato: " + r.description);
+  }
+  if (pathname === "/api/visit") {
+    const v = await req.json().catch(() => ({}));
+    const email = String(v.email || "").toLowerCase(), name = String(v.name || "").trim().slice(0, 50);
+    if (req.method !== "POST" || !name || email.length > 80 || !/^[a-z0-9._%+-]+@gmail\.com$/.test(email))
+      return Response.json({}, { status: 400 });
+    await db().setJSON(`web/${email}`, { name, email, date: today() });
+    return Response.json({});
   }
   if (pathname === "/bot") {
     if (req.headers.get("x-telegram-bot-api-secret-token") !== secret()) return new Response("", { status: 403 });
@@ -126,8 +145,17 @@ export default async (req) => {
     if (msg?.chat?.type !== "private") return new Response("ok");
     const chat = msg.chat.id, text = (msg.text || "").trim();
     let reply_markup = KEYS, out;
+    await db().setJSON(`user/${chat}`, { name: msg.from.first_name, username: msg.from.username || "", date: today() });
+    if (text === "/id") {
+      await tg("sendMessage", { chat_id: chat, text: `Sizning ID: ${chat}` });
+      return new Response("ok");
+    }
+    if (text === "/users" && String(chat) === (env("ADMIN_ID") || "").trim()) {
+      await tg("sendMessage", { chat_id: chat, text: await users() });
+      return new Response("ok");
+    }
     if (text.split(" ")[0] === "/start") {
-      out = `Assalomu alaykum, ${msg.from.first_name}!\nPulHamyon — xarajatlaringizni 5 soniyada yozib boradigan hamyon.\n\n✍️ Shu chatga yozing: ovqatga 20000\n\nYoki pastdagi tugma bilan ilovani oching 👇`;
+      out = `Assalomu alaykum, ${msg.from.first_name}!\nPulHamyon — xarajatlaringizni 5 soniyada yozib boradigan hamyon.\n\n✍️ Shu chatga yozing: ovqatga 20000\n\nYoki pastdagi tugma bilan ilovani oching 👇\n\nℹ️ Ismingiz va username’ingiz bot egasiga ko‘rinadi.`;
       reply_markup = { inline_keyboard: [[{ text: "📱 Ilovani ochish", web_app: { url: await link(chat, origin) } }]] };
     } else out = await answer(chat, text);
     if (typeof out === "object") await ask(chat, out);
